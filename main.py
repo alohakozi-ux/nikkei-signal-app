@@ -8,8 +8,7 @@
              または保有期間(約3週間)に達したら通知する。
 
 使い方:
-  python main.py            # 通常実行(休場日は何もしない)
-  python main.py --force    # 休場日でも実行する(テスト用)
+  python main.py            # 通常実行(最新の株価の日付を基準に動く)
 """
 
 import sys
@@ -26,7 +25,6 @@ from positions import (
     has_open_position,
     open_position,
     check_exits,
-    today_jst,
 )
 from signal_logic_v2 import OLD_CONFIG, judge_signal
 
@@ -67,8 +65,6 @@ def fetch_batch(symbols: list[str]) -> dict[str, pd.DataFrame]:
 
 
 def main():
-    force = "--force" in sys.argv
-    today = today_jst()
 
     tickers_df = load_tickers(TICKERS_CSV)
     positions_df = load_positions()
@@ -114,16 +110,14 @@ def main():
         print("株価を取得できませんでした。", file=sys.stderr)
         return
 
-    # 休場日(土日祝)は、最新の株価が今日のものではないので何もしない
-    last_trading_day = max(latest_dates)
-    if last_trading_day != today and not force:
-        print(f"本日({today})は取引がありません(最新の株価は{last_trading_day})。何もしません。")
-        return
+    # 実行が深夜0時をすぎることがあるので、「今日」ではなく「最新の株価の日付」を基準にする。
+    # (同じ日のデータで2回動いても、買いは重複せず、決済も済んでいるので、何も起きない)
+    as_of = max(latest_dates)
 
     for s in new_signals:
-        positions_df = open_position(positions_df, s["code"], s["name"], "BUY", s["price"])
+        positions_df = open_position(positions_df, s["code"], s["name"], "BUY", s["price"], as_of)
 
-    positions_df, exit_alerts = check_exits(positions_df, latest_prices)
+    positions_df, exit_alerts = check_exits(positions_df, latest_prices, as_of)
 
     save_positions(positions_df)
 

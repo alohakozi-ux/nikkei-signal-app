@@ -66,13 +66,15 @@ def has_open_position(positions_df: pd.DataFrame, code: str, side: str | None = 
 
 
 def open_position(
-    positions_df: pd.DataFrame, code: str, name: str, signal_type: str, price: float
+    positions_df: pd.DataFrame, code: str, name: str, signal_type: str, price: float, as_of=None
 ) -> pd.DataFrame:
+    # as_of = the date of the latest price data (the cron run can be delayed past midnight JST)
+    as_of = as_of or today_jst()
     new_row = {
         "code": code,
         "name": name,
         "type": signal_type,
-        "entry_date": today_jst().strftime("%Y-%m-%d"),
+        "entry_date": as_of.strftime("%Y-%m-%d"),
         "entry_price": round(price, 1),
         "status": "open",
         "exit_date": "",
@@ -83,11 +85,11 @@ def open_position(
 
 
 def check_exits(
-    positions_df: pd.DataFrame, latest_prices: dict
+    positions_df: pd.DataFrame, latest_prices: dict, as_of=None
 ) -> tuple[pd.DataFrame, list[dict]]:
     """保有中のポジションをチェックし、損切り・利確・保有期間終了に該当するものを決済する"""
     alerts = []
-    today = today_jst()
+    today = as_of or today_jst()
 
     for idx, row in positions_df.iterrows():
         if row["status"] != "open":
