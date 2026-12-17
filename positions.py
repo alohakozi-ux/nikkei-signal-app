@@ -34,6 +34,7 @@ COLUMNS = [
     "exit_date",
     "exit_price",
     "return_pct",
+    "strategy",  # "contrarian" (逆張り) / "trend" (順張り); blank = old records
 ]
 
 
@@ -66,7 +67,7 @@ def has_open_position(positions_df: pd.DataFrame, code: str, side: str | None = 
 
 
 def open_position(
-    positions_df: pd.DataFrame, code: str, name: str, signal_type: str, price: float, as_of=None
+    positions_df: pd.DataFrame, code: str, name: str, signal_type: str, price: float, as_of=None, strategy: str = ""
 ) -> pd.DataFrame:
     # as_of = the date of the latest price data (the cron run can be delayed past midnight JST)
     as_of = as_of or today_jst()
@@ -80,6 +81,7 @@ def open_position(
         "exit_date": "",
         "exit_price": "",
         "return_pct": "",
+        "strategy": strategy,
     }
     return pd.concat([positions_df, pd.DataFrame([new_row])], ignore_index=True)
 
@@ -119,6 +121,7 @@ def check_exits(
                     "code": code,
                     "name": row["name"],
                     "type": signal_type,
+                    "strategy": row.get("strategy", ""),
                     "reason": "要確認(株式分割などの可能性)",
                     "entry_price": entry_price,
                     "exit_price": round(latest_price, 1),
@@ -145,6 +148,7 @@ def check_exits(
                     "code": code,
                     "name": row["name"],
                     "type": signal_type,
+                    "strategy": row.get("strategy", ""),
                     "reason": exit_reason,
                     "entry_price": entry_price,
                     "exit_price": round(latest_price, 1),
