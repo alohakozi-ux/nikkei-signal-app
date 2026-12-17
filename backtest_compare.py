@@ -1,16 +1,17 @@
 """
-直近1か月シミュレーション: もし1か月前から新しい通知ルールで買っていたら、今いくらの損益か。
+順張り(トレンドに乗る)買いのバックテスト。今の逆張りルールと過去5年で比べる。
 
-ルール(本番の main.py と同じ):
-  日足で「RSI25以下」かつ「出来高が直近平均の2倍以上」になった銘柄を、翌朝の始値で買う。
-  損切り-8%、利確+10%、最大15営業日保有。同じ銘柄は、前のポジションが終わるまで買わない。
-  株式分割の影響を避けるため、分割調整済みの株価を使う。
+順張りの買い条件(4種類):
+  A: 終値が過去20日の高値を更新 + 出来高が平均の1.5倍以上 + 終値が25日線の上
+  B: Aの出来高を2倍以上にしたもの
+  C: 終値が過去60日の高値を更新 + 出来高1.5倍以上 + 終値が75日線の上
+  D: 25日線が75日線を上抜け(直近3日以内) + 出来高1.5倍以上 + 終値が25日線の上
+  R(参考): 今の逆張りルール(RSI25以下 + 出来高2倍以上)
 
-前提:
-  - 1件ごとに100万円ずつ買ったと考える(金額は INVEST_PER_TRADE で変更できる)
-  - 手数料・税金・約定のズレは考慮しない
-  - 損切り・利確は、その日の終値で判定する
-  - 今まだ持っているもの(保有中)は、最新の終値で計算した含み損益
+買い方: シグナルが出た翌朝の始値で買う。同じ銘柄は、前のポジションが終わるまで買わない。
+決済:   損切り・利確は終値で判定。期間の最後まで行ったら、その日の終値で決済。
+        決済ルールは2通りで比べる。
+前提:   手数料・税金なし。分割調整済みの株価。現在の225銘柄で過去を見るため、成績は実際より良く出やすい。
 
 使い方:
   python backtest_compare.py             # 結果をメールで送る
@@ -28,27 +29,25 @@ import yfinance as yf
 from signal_logic_v2 import OLD_CONFIG, calc_signals
 
 TICKERS_CSV = "tickers_nikkei225.csv"
-
-PERIOD = "8mo"            # 取得する期間(RSIなどの助走期間込み)
-MONTH_DAYS = 30           # 何日前から始めたことにするか
-HOLDING_DAYS = 15
-STOP_LOSS_PCT = 0.08
-TAKE_PROFIT_PCT = 0.10
-INVEST_PER_TRADE = 1_000_000  # 1件あたりの投資額(円)
+PERIOD = "5y"
 BATCH_SIZE = 50
 
-# 買いのみ・RSI25以下・出来高2倍以上(本番と同じ)
-CONFIG = replace(OLD_CONFIG, rsi_buy_th=25.0, volume_spike_th=2.0)
+# (名前, 損切り, 利確, 最大保有営業日)
+EXIT_SETS = [
+    ("決済X1: 損切-8%/利確+10%/15日", 0.08, 0.10, 15),
+    ("決済X2: 損切-5%/利確+15%/20日", 0.05, 0.15, 20),
+]
+
+REF_CONFIG = replace(OLD_CONFIG, rsi_buy_th=25.0, volume_spike_th=2.0)
 
 
-def load_tickers(csv_path: str) -> pd.DataFrame:
+def load_tickers(csv_path):
     df = pd.read_csv(csv_path, dtype={"code": str})
     df["yf_symbol"] = df["code"] + ".T"
     return df
 
 
-def clean(df: pd.DataFrame) -> pd.DataFrame:
-    """欠損行を除き、日付を「時刻なし・タイムゾーンなし」にそろえる"""
+def clean(df):
     df = df.dropna(how="all").copy()
     idx = pd.DatetimeIndex(df.index)
     if idx.tz is not None:
@@ -57,15 +56,10 @@ def clean(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def fetch_batch(symbols: list[str]) -> dict[str, pd.DataFrame]:
+def fetch_batch(symbols):
     data = yf.download(
-        tickers=" ".join(symbols),
-        period=PERIOD,
-        interval="1d",
-        group_by="ticker",
-        auto_adjust=True,  # 株式分割・配当を調整した株価
-        threads=True,
-        progress=False,
+        tickers=" ".join(symbols), period=PERIOD, interval="1d",
+        group_by="ticker", auto_adjust=True, threads=True, progress=False,
     )
     result = {}
     if len(symbols) == 1:
@@ -77,70 +71,99 @@ def fetch_batch(symbols: list[str]) -> dict[str, pd.DataFrame]:
     return result
 
 
-def simulate_recent(df: pd.DataFrame, signals: pd.Series, start_idx: int):
-    """
-    start_idx 以降のシグナルを、翌朝の始値で買った場合の結果にする。
-    戻り値: (買った記録のリスト, 最新日にシグナルが出ている=明日の朝の買い候補か)
-    """
+def trend_signals(df):
+    """順張りの買い条件を4種類まとめて計算する。戻り値: {名前: bool配列}"""
+    c, h, v = df["Close"], df["High"], df["Volume"]
+    ma25 = c.rolling(25).mean()
+    ma75 = c.rolling(75).mean()
+    vol_ratio = v / v.rolling(20).mean().shift(1)
+    high20 = h.rolling(20).max().shift(1)
+    high60 = h.rolling(60).max().shift(1)
+
+    cross = (ma25 > ma75) & (ma25.shift(1) <= ma75.shift(1))
+    cross_recent = cross.rolling(3).max().fillna(0) > 0
+
+    a = (c > high20) & (vol_ratio >= 1.5) & (c > ma25)
+    b = (c > high20) & (vol_ratio >= 2.0) & (c > ma25)
+    cc = (c > high60) & (vol_ratio >= 1.5) & (c > ma75)
+    d = cross_recent & (vol_ratio >= 1.5) & (c > ma25)
+    return {
+        "A 20日高値更新+出来高1.5倍": a.fillna(False).to_numpy(),
+        "B 20日高値更新+出来高2倍": b.fillna(False).to_numpy(),
+        "C 60日高値更新+出来高1.5倍": cc.fillna(False).to_numpy(),
+        "D ゴールデンクロス+出来高1.5倍": d.fillna(False).to_numpy(),
+    }
+
+
+def simulate(df, sig, stop, tp, hold):
+    """翌朝の始値で買い、損切り/利確/期間満了で決済。戻り値: [(シグナル日, リターン)]"""
     close = df["Close"].to_numpy(dtype=float)
     open_ = df["Open"].to_numpy(dtype=float)
-    sig = signals.to_numpy()
     n = len(df)
-
     trades = []
-    next_ok = start_idx
-    for i in range(start_idx, n - 1):  # 翌日(i+1)のデータが必要
+    next_ok = 0
+    for i in range(n - 1):
         if i < next_ok or not sig[i]:
             continue
         entry = open_[i + 1]
         if not np.isfinite(entry) or entry <= 0:
             continue
-
-        exit_idx, reason = None, None
-        for j in range(i + 1, min(i + HOLDING_DAYS, n - 1) + 1):
+        end = min(i + hold, n - 1)
+        exit_idx = None
+        for j in range(i + 1, end + 1):
             r = close[j] / entry - 1.0
-            if r <= -STOP_LOSS_PCT:
-                exit_idx, reason = j, "損切り"
-                break
-            if r >= TAKE_PROFIT_PCT:
-                exit_idx, reason = j, "利確"
+            if r <= -stop or r >= tp:
+                exit_idx = j
                 break
         if exit_idx is None:
-            if i + HOLDING_DAYS <= n - 1:
-                exit_idx, reason = i + HOLDING_DAYS, "期間満了"
-            else:
-                exit_idx, reason = n - 1, "保有中"
-
-        trades.append(
-            {
-                "signal_date": df.index[i],
-                "entry_date": df.index[i + 1],
-                "entry_price": entry,
-                "exit_date": df.index[exit_idx],
-                "exit_price": close[exit_idx],
-                "ret": close[exit_idx] / entry - 1.0,
-                "reason": reason,
-            }
-        )
-        next_ok = n if reason == "保有中" else exit_idx + 1
-
-    candidate = bool(sig[n - 1]) and next_ok <= n - 1 and n - 1 >= start_idx
-    return trades, candidate
+            if i + hold > n - 1:
+                break  # まだ期間が終わっていないものは数えない
+            exit_idx = i + hold
+        r = close[exit_idx] / entry - 1.0
+        # 株式分割などの異常値は除く
+        if abs(r) < 0.35:
+            trades.append((df.index[i], r))
+        next_ok = exit_idx + 1
+    return trades
 
 
-def yen(x: float) -> str:
-    """円をわかりやすい表記(万円)にする"""
-    return f"{x / 10_000:+,.1f}万円"
+def stats(trades, all_dates_mid, last_year_start):
+    if not trades:
+        return None
+    r = np.array([t[1] for t in trades])
+    dates = np.array([t[0] for t in trades], dtype="datetime64[ns]")
+    wins, losses = r[r > 0].sum(), -r[r <= 0].sum()
+    front = r[dates < np.datetime64(all_dates_mid)]
+    back = r[dates >= np.datetime64(all_dates_mid)]
+    last = r[dates >= np.datetime64(last_year_start)]
+    return {
+        "n": len(r),
+        "win": (r > 0).mean() * 100,
+        "avg": r.mean() * 100,
+        "pf": wins / losses if losses > 0 else float("inf"),
+        "front": front.mean() * 100 if len(front) else float("nan"),
+        "back": back.mean() * 100 if len(back) else float("nan"),
+        "last": last.mean() * 100 if len(last) else float("nan"),
+        "last_n": len(last),
+    }
+
+
+def fmt(s):
+    if s is None:
+        return "  該当なし"
+    pf = "∞" if s["pf"] == float("inf") else f"{s['pf']:.2f}"
+    return (
+        f"  件数{s['n']:>5} 勝率{s['win']:5.1f}% 平均{s['avg']:+6.2f}% PF{pf:>5} | "
+        f"前半{s['front']:+6.2f}% 後半{s['back']:+6.2f}% 直近1年{s['last']:+6.2f}%({s['last_n']}件)"
+    )
 
 
 def main():
     send_mail = "--no-email" not in sys.argv
-
     tickers_df = load_tickers(TICKERS_CSV)
     symbols = tickers_df["yf_symbol"].tolist()
-    names = dict(zip(tickers_df["code"], tickers_df["name"]))
 
-    all_data: dict[str, pd.DataFrame] = {}
+    all_data = {}
     for i in range(0, len(symbols), BATCH_SIZE):
         try:
             batch = fetch_batch(symbols[i : i + BATCH_SIZE])
@@ -149,81 +172,47 @@ def main():
             continue
         for sym, df in batch.items():
             df = clean(df)
-            if "Close" in df.columns and "Open" in df.columns and len(df) > 80:
+            if all(col in df.columns for col in ("Open", "High", "Close", "Volume")) and len(df) > 200:
                 all_data[sym] = df
         time.sleep(1)
     print(f"取得できた銘柄数: {len(all_data)}")
 
-    last_date = max(df.index[-1] for df in all_data.values())
-    start_date = last_date - pd.Timedelta(days=MONTH_DAYS)
+    first = min(df.index[0] for df in all_data.values())
+    last = max(df.index[-1] for df in all_data.values())
+    mid = first + (last - first) / 2
+    last_year_start = last - pd.Timedelta(days=365)
 
-    trades, candidates = [], []
+    names = None
+    results = {}  # (rule, exit_name) -> trades
     for sym, df in all_data.items():
-        code = sym.replace(".T", "")
-        start_idx = int(df.index.searchsorted(start_date))
-        signals = calc_signals(df, CONFIG)
-        signals = signals.where(signals == "BUY", "")  # 買いだけを使う
-        ts, cand = simulate_recent(df, signals, start_idx)
-        for t in ts:
-            t["code"], t["name"] = code, names.get(code, code)
-            trades.append(t)
-        if cand:
-            candidates.append((code, names.get(code, code), float(df["Close"].iloc[-1])))
-
-    trades.sort(key=lambda t: (t["signal_date"], t["code"]))
-    closed = [t for t in trades if t["reason"] != "保有中"]
-    holding = [t for t in trades if t["reason"] == "保有中"]
-
-    pl_closed = sum(t["ret"] for t in closed) * INVEST_PER_TRADE
-    pl_holding = sum(t["ret"] for t in holding) * INVEST_PER_TRADE
-    wins = sum(1 for t in closed if t["ret"] > 0)
-
-    # 同時に持っていた最大の件数(必要な資金の目安)
-    days = pd.bdate_range(start_date, last_date)
-    peak = 0
-    for d in days:
-        cnt = sum(1 for t in trades if t["entry_date"] <= d <= t["exit_date"])
-        peak = max(peak, cnt)
+        sigs = trend_signals(df)
+        ref = calc_signals(df, REF_CONFIG)
+        sigs["R(参考) 今の逆張りRSI25+出来高2倍"] = (ref == "BUY").to_numpy()
+        names = list(sigs.keys())
+        for rule, sig in sigs.items():
+            for ename, stop, tp, hold in EXIT_SETS:
+                results.setdefault((rule, ename), []).extend(simulate(df, sig, stop, tp, hold))
 
     lines = [
-        f"■ シミュレーション期間: {start_date.strftime('%Y-%m-%d')} 〜 {last_date.strftime('%Y-%m-%d')} "
-        f"(1か月前から始めたと仮定)",
-        "■ ルール: 日足でRSI25以下かつ出来高2倍以上 → 翌朝の始値で買う。損切り-8%、利確+10%、最大15営業日",
-        f"■ 前提: 1件ごとに{INVEST_PER_TRADE // 10_000}万円ずつ買う。手数料・税金は含まない",
+        f"■ 期間: {first.strftime('%Y-%m-%d')} 〜 {last.strftime('%Y-%m-%d')}({len(all_data)}銘柄、買いのみ、翌朝の始値で買う)",
+        f"■ 前半/後半の境: {mid.strftime('%Y-%m-%d')}  PF=勝ちの合計÷負けの合計(1より大きいと黒字)",
+        "■ 注意: 現在の225銘柄で過去を見ているので、実際より良く出やすい。手数料・税金なし。",
         "",
-        f"■ 買った件数: {len(trades)}件(決済済み{len(closed)}件 / 保有中{len(holding)}件)",
-        f"■ 合計損益: {yen(pl_closed + pl_holding)}",
-        f"     うち決済済み: {yen(pl_closed)} / 保有中の含み損益: {yen(pl_holding)}",
     ]
-    if closed:
-        avg = np.mean([t["ret"] for t in closed]) * 100
-        lines.append(f"■ 決済済みの勝率: {wins}/{len(closed)}件 = {wins / len(closed) * 100:.1f}%  平均リターン: {avg:+.2f}%")
-    lines.append(f"■ 同時に持っていた最大の件数: {peak}件(必要な資金の目安: 約{peak * INVEST_PER_TRADE // 10_000}万円)")
-    lines.append("")
-    if candidates:
-        lines.append("■ 明日の朝の買い候補(今日の大引けでシグナルが出た銘柄)")
-        for code, name, price in candidates:
-            lines.append(f"   {code} {name}  終値:{price:,.1f}円")
-    else:
-        lines.append("■ 明日の朝の買い候補: なし")
-    lines += ["", "--- 1件ごとの結果(シグナルが出た日の順) ---"]
-    for t in trades:
-        lines.append(
-            f"{t['signal_date'].strftime('%m/%d')}→{t['exit_date'].strftime('%m/%d')} "
-            f"[{t['reason']}] {t['code']} {t['name']}  "
-            f"買値:{t['entry_price']:,.1f}円 → {t['exit_price']:,.1f}円  "
-            f"{t['ret'] * 100:+.2f}% ({yen(t['ret'] * INVEST_PER_TRADE)})"
-        )
-    lines += ["", "※ 過去の仮想の結果です。将来の成績を保証しません。売買はご自身の判断で行ってください。"]
+    for ename, *_ in EXIT_SETS:
+        lines.append(f"【{ename}】")
+        for rule in names:
+            lines.append(rule)
+            lines.append(fmt(stats(results.get((rule, ename), []), mid, last_year_start)))
+        lines.append("")
+    lines.append("※ 過去の結果は将来を保証しません。件数が少ない(30件未満)ものは参考程度に見てください。")
     body = "\n".join(lines)
     print(body)
 
     if send_mail:
         from notifier import send_email
 
-        send_email(
-            f"【直近1か月シミュレーション】合計{yen(pl_closed + pl_holding)}(買い{len(trades)}件)", body
-        )
+        send_email("【順張り買いのバックテスト】4種類と今のルールの比較", body)
         print("メールを送信しました")
 
 
