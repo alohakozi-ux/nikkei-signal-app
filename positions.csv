@@ -441,3 +441,4 @@ code,name,type,entry_date,entry_price,status,exit_date,exit_price,return_pct,str
 7735,SCREENホールディングス,BUY,2026-11-06,7778.0,closed,2026-11-11,8777.0,12.84,
 7741,HOYA,BUY,2026-11-06,22395.0,closed,2026-11-27,24325.0,8.62,
 8233,高島屋,BUY,2026-12-17,1950.5,open,,,,contrarian
+1803,清水建設,BUY,2026-12-18,2297.0,open,,,,trend
